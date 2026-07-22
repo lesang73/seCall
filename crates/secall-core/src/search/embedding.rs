@@ -137,6 +137,23 @@ impl Embedder for OllamaEmbedder {
 
 // ─── OrtEmbedder ─────────────────────────────────────────────────────────────
 
+/// ORT intra-op thread count, clamped to [2, 4] so embedding inference
+/// coexists with other processes on the host instead of claiming all cores.
+/// Override with the `SECALL_ORT_THREADS` env var for tuning/rollback.
+fn ort_intra_threads() -> usize {
+    ort_intra_threads_from(std::env::var("SECALL_ORT_THREADS").ok().as_deref())
+}
+
+fn ort_intra_threads_from(env_override: Option<&str>) -> usize {
+    if let Some(n) = env_override.and_then(|v| v.parse::<usize>().ok()) {
+        return n.max(1);
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 4)
+}
+
 /// Local ONNX-based embedder using ort + tokenizers.
 /// Requires model files at `model_dir/model.onnx` and `model_dir/tokenizer.json`.
 pub struct OrtEmbedder {
@@ -159,6 +176,7 @@ impl OrtEmbedder {
         use ort::session::builder::GraphOptimizationLevel;
 
         let pool_size = pool_size.max(1);
+        let intra_threads = ort_intra_threads();
         let tokenizer = tokenizers::Tokenizer::from_file(model_dir.join("tokenizer.json"))
             .map_err(|e| anyhow!("tokenizer load failed: {e}"))?;
 
@@ -176,6 +194,10 @@ impl OrtEmbedder {
         let mut first_session = builder
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(|e| anyhow!("opt level: {e}"))?
+            .with_intra_threads(intra_threads)
+            .map_err(|e| anyhow!("intra threads: {e}"))?
+            .with_inter_threads(1)
+            .map_err(|e| anyhow!("inter threads: {e}"))?
             .commit_from_file(model_dir.join("model.onnx"))
             .map_err(|e| anyhow!("load model: {e}"))?;
 
@@ -199,6 +221,10 @@ impl OrtEmbedder {
             let sess = builder
                 .with_optimization_level(GraphOptimizationLevel::Level3)
                 .map_err(|e| anyhow!("opt level: {e}"))?
+                .with_intra_threads(intra_threads)
+                .map_err(|e| anyhow!("intra threads: {e}"))?
+                .with_inter_threads(1)
+                .map_err(|e| anyhow!("inter threads: {e}"))?
                 .commit_from_file(model_dir.join("model.onnx"))
                 .map_err(|e| anyhow!("load model: {e}"))?;
             sessions.push(Arc::new(Mutex::new(sess)));
@@ -855,6 +881,31 @@ impl Embedder for OpenAIEmbedder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ─── Track B: ORT intra-op thread clamp ──────────────────────────────
+
+    #[test]
+    fn test_ort_intra_threads_env_override() {
+        assert_eq!(ort_intra_threads_from(Some("3")), 3);
+        assert_eq!(ort_intra_threads_from(Some("8")), 8); // explicit override not clamped
+    }
+
+    #[test]
+    fn test_ort_intra_threads_env_override_zero_floors_to_one() {
+        assert_eq!(ort_intra_threads_from(Some("0")), 1);
+    }
+
+    #[test]
+    fn test_ort_intra_threads_invalid_env_falls_back_to_default() {
+        let n = ort_intra_threads_from(Some("not-a-number"));
+        assert!((2..=4).contains(&n));
+    }
+
+    #[test]
+    fn test_ort_intra_threads_default_clamped_2_to_4() {
+        let n = ort_intra_threads_from(None);
+        assert!((2..=4).contains(&n));
+    }
 
     #[test]
     fn test_embedder_trait_ollama() {
