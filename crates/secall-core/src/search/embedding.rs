@@ -1,4 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
@@ -493,15 +496,27 @@ struct LazyOrtState {
     model_dir: PathBuf,
     pool_size: usize,
     inner: tokio::sync::OnceCell<OrtEmbedder>,
+    ort_failed: AtomicBool,
+    fallback: Option<OllamaEmbedder>,
 }
 
 impl LazyOrtEmbedder {
     pub fn with_pool_size(model_dir: &Path, pool_size: usize) -> Self {
+        Self::with_pool_size_and_fallback(model_dir, pool_size, None)
+    }
+
+    pub fn with_pool_size_and_fallback(
+        model_dir: &Path,
+        pool_size: usize,
+        fallback: Option<OllamaEmbedder>,
+    ) -> Self {
         Self {
             state: Arc::new(LazyOrtState {
                 model_dir: model_dir.to_path_buf(),
                 pool_size: pool_size.max(1),
                 inner: tokio::sync::OnceCell::const_new(),
+                ort_failed: AtomicBool::new(false),
+                fallback,
             }),
         }
     }
@@ -513,8 +528,13 @@ impl LazyOrtEmbedder {
     }
 
     async fn get_or_init(&self) -> anyhow::Result<&OrtEmbedder> {
+        if self.state.ort_failed.load(Ordering::Acquire) {
+            return Err(anyhow!("lazy ORT initialization previously failed"));
+        }
+
         let state = Arc::clone(&self.state);
-        self.state
+        let result = self
+            .state
             .inner
             .get_or_try_init(|| async move {
                 let model_dir = state.model_dir.clone();
@@ -530,25 +550,80 @@ impl LazyOrtEmbedder {
                 .await
                 .map_err(|e| anyhow!("lazy ORT load task failed: {e}"))?
             })
+            .await;
+
+        match result {
+            Ok(embedder) => Ok(embedder),
+            Err(error) => {
+                self.state.ort_failed.store(true, Ordering::Release);
+                Err(anyhow!("lazy ORT load failed: {error}"))
+            }
+        }
+    }
+
+    async fn fallback_embed(&self, text: &str, ort_error: anyhow::Error) -> Result<Vec<f32>> {
+        let Some(fallback) = &self.state.fallback else {
+            return Err(ort_error);
+        };
+        if !fallback.is_available().await {
+            return Err(ort_error.context("Ollama fallback unavailable"));
+        }
+
+        tracing::warn!(error = %ort_error, "lazy ORT initialization failed, using Ollama fallback");
+        fallback
+            .embed(text)
             .await
-            .map_err(|e| anyhow!("lazy ORT load failed: {e}"))
+            .map_err(|error| anyhow!("lazy ORT load failed; Ollama fallback failed: {error}"))
+    }
+
+    async fn fallback_embed_batch(
+        &self,
+        texts: &[&str],
+        ort_error: anyhow::Error,
+    ) -> Result<Vec<Vec<f32>>> {
+        let Some(fallback) = &self.state.fallback else {
+            return Err(ort_error);
+        };
+        if !fallback.is_available().await {
+            return Err(ort_error.context("Ollama fallback unavailable"));
+        }
+
+        tracing::warn!(error = %ort_error, "lazy ORT initialization failed, using Ollama fallback");
+        fallback
+            .embed_batch(texts)
+            .await
+            .map_err(|error| anyhow!("lazy ORT load failed; Ollama fallback failed: {error}"))
     }
 }
 
 #[async_trait]
 impl Embedder for LazyOrtEmbedder {
     async fn embed(&self, text: &str) -> Result<Vec<f32>> {
-        self.get_or_init().await?.embed(text).await
+        match self.get_or_init().await {
+            Ok(embedder) => embedder.embed(text).await,
+            Err(error) => self.fallback_embed(text, error).await,
+        }
     }
 
     async fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        self.get_or_init().await?.embed_batch(texts).await
+        match self.get_or_init().await {
+            Ok(embedder) => embedder.embed_batch(texts).await,
+            Err(error) => self.fallback_embed_batch(texts, error).await,
+        }
     }
 
     async fn is_available(&self) -> bool {
-        self.state.model_dir.join("model.onnx").is_file()
+        let ort_files_present = self.state.model_dir.join("model.onnx").is_file()
             && self.state.model_dir.join("model.onnx_data").is_file()
-            && self.state.model_dir.join("tokenizer.json").is_file()
+            && self.state.model_dir.join("tokenizer.json").is_file();
+        if ort_files_present {
+            return true;
+        }
+
+        match &self.state.fallback {
+            Some(fallback) => fallback.is_available().await,
+            None => false,
+        }
     }
 
     fn dimensions(&self) -> usize {
@@ -1024,6 +1099,33 @@ mod tests {
         let embedder = LazyOrtEmbedder::with_pool_size(dir.path(), 1);
 
         assert!(!embedder.is_available().await);
+        assert!(!embedder.is_loaded());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_lazy_ort_falls_back_to_ollama_after_load_failure() {
+        let mut server = mockito::Server::new_async().await;
+        let _tags = server
+            .mock("GET", "/api/tags")
+            .with_status(200)
+            .with_body(r#"{"models":[]}"#)
+            .create_async()
+            .await;
+        let _embed = server
+            .mock("POST", "/api/embed")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"embeddings":[[0.1,0.2,0.3]]}"#)
+            .create_async()
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fallback = OllamaEmbedder::new(Some(&server.url()), Some("fallback"));
+        let embedder = LazyOrtEmbedder::with_pool_size_and_fallback(dir.path(), 1, Some(fallback));
+
+        let embedding = embedder.embed("hello").await.unwrap();
+
+        assert_eq!(embedding, vec![0.1, 0.2, 0.3]);
         assert!(!embedder.is_loaded());
     }
 

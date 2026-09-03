@@ -451,7 +451,12 @@ pub async fn create_vector_indexer(config: &Config) -> Option<VectorIndexer> {
 
             let pool = resolve_pool_size(config);
             if config.embedding.lazy_load {
-                let e = LazyOrtEmbedder::with_pool_size(&model_dir, pool);
+                let fallback = OllamaEmbedder::new(
+                    config.embedding.ollama_url.as_deref(),
+                    config.embedding.ollama_model.as_deref(),
+                );
+                let e =
+                    LazyOrtEmbedder::with_pool_size_and_fallback(&model_dir, pool, Some(fallback));
                 tracing::info!(
                     pool_size = pool,
                     "ort ONNX configured for lazy load, local vector search enabled"
@@ -564,7 +569,11 @@ async fn try_ort_cpu_fallback(config: &Config) -> Option<VectorIndexer> {
 
     let pool = resolve_pool_size(config);
     let indexer = if config.embedding.lazy_load {
-        let e = LazyOrtEmbedder::with_pool_size(&model_dir, pool);
+        let fallback = OllamaEmbedder::new(
+            config.embedding.ollama_url.as_deref(),
+            config.embedding.ollama_model.as_deref(),
+        );
+        let e = LazyOrtEmbedder::with_pool_size_and_fallback(&model_dir, pool, Some(fallback));
         tracing::info!(
             pool_size = pool,
             "ORT CPU fallback configured for lazy load, vector search enabled"
