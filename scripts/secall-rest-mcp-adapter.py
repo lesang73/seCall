@@ -200,6 +200,17 @@ def call_tool(name: str, arguments: dict[str, Any] | None) -> Any:
     raise ValueError(f"unknown tool: {name}")
 
 
+def _tool_result(value: Any) -> dict[str, Any]:
+    return {
+        "content": [
+            {
+                "type": "text",
+                "text": json.dumps(value, ensure_ascii=False, indent=2),
+            }
+        ]
+    }
+
+
 def _error_result(error: Exception) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": str(error)}], "isError": True}
 
@@ -234,7 +245,7 @@ def _handle_message(message: dict[str, Any]) -> dict[str, Any] | None:
             error = {"code": -32602, "message": "tools/call requires a tool name"}
             return {"jsonrpc": "2.0", "id": request_id, "error": error}
         try:
-            result = call_tool(params["name"], params.get("arguments"))
+            result = _tool_result(call_tool(params["name"], params.get("arguments")))
         except (RuntimeError, ValueError, TypeError) as error:
             result = _error_result(error)
         return {"jsonrpc": "2.0", "id": request_id, "result": result}

@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import pathlib
 import unittest
 from unittest.mock import patch
@@ -54,6 +55,25 @@ class AdapterTests(unittest.TestCase):
                     ]
                 },
             )
+
+    @patch.object(ADAPTER, "call_tool", return_value={"sessions": 1})
+    def test_tools_call_wraps_success_in_mcp_content(self, call_tool) -> None:
+        response = ADAPTER._handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {"name": "status", "arguments": {}},
+            }
+        )
+
+        self.assertIsNotNone(response)
+        self.assertEqual(response["result"]["content"][0]["type"], "text")
+        self.assertEqual(
+            json.loads(response["result"]["content"][0]["text"]),
+            {"sessions": 1},
+        )
+        call_tool.assert_called_once_with("status", {})
 
 
 if __name__ == "__main__":
