@@ -289,6 +289,7 @@ fn print_llm_summary(config: &Config) {
             .as_deref()
             .unwrap_or("(not set)")
     );
+    println!("  lazy_load: {}", config.embedding.lazy_load);
     println!();
 
     println!("Environment indicators");
@@ -699,6 +700,11 @@ pub fn run_set(key: &str, value: &str) -> Result<()> {
                 anyhow::bail!("invalid openvino device: '{}'. Valid: NPU, GPU, CPU", value);
             }
             config.embedding.openvino_device = Some(value.to_string());
+        }
+        "embedding.lazy_load" => {
+            config.embedding.lazy_load = value
+                .parse()
+                .context("embedding.lazy_load must be true or false")?;
         }
         "openvino.dir" => {
             let path = PathBuf::from(shellexpand::tilde(value).to_string());

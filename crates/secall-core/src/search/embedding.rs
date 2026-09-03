@@ -4,7 +4,7 @@ use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 // ─── Embedder trait ───────────────────────────────────────────────────────────
 
@@ -478,6 +478,89 @@ impl Embedder for OrtEmbedder {
     }
 }
 
+/// ORT embedder that defers loading the tokenizer and ONNX sessions until the
+/// first embedding request.
+///
+/// MCP clients commonly start for keyword-only work. Keeping the model behind
+/// a Tokio OnceCell avoids paying the multi-gigabyte process footprint in that
+/// case while preserving the existing ORT implementation and session pool
+/// once semantic search is requested.
+pub struct LazyOrtEmbedder {
+    state: Arc<LazyOrtState>,
+}
+
+struct LazyOrtState {
+    model_dir: PathBuf,
+    pool_size: usize,
+    inner: tokio::sync::OnceCell<OrtEmbedder>,
+}
+
+impl LazyOrtEmbedder {
+    pub fn with_pool_size(model_dir: &Path, pool_size: usize) -> Self {
+        Self {
+            state: Arc::new(LazyOrtState {
+                model_dir: model_dir.to_path_buf(),
+                pool_size: pool_size.max(1),
+                inner: tokio::sync::OnceCell::const_new(),
+            }),
+        }
+    }
+
+    /// Return whether the ORT model has been initialized in this process.
+    /// Intended for diagnostics and validation; this method never initializes it.
+    pub fn is_loaded(&self) -> bool {
+        self.state.inner.get().is_some()
+    }
+
+    async fn get_or_init(&self) -> anyhow::Result<&OrtEmbedder> {
+        let state = Arc::clone(&self.state);
+        self.state
+            .inner
+            .get_or_try_init(|| async move {
+                let model_dir = state.model_dir.clone();
+                let pool_size = state.pool_size;
+                tracing::info!(
+                    path = %model_dir.display(),
+                    pool_size,
+                    "loading ORT ONNX model on first embedding request"
+                );
+                tokio::task::spawn_blocking(move || {
+                    OrtEmbedder::with_pool_size(&model_dir, pool_size)
+                })
+                .await
+                .map_err(|e| anyhow!("lazy ORT load task failed: {e}"))?
+            })
+            .await
+            .map_err(|e| anyhow!("lazy ORT load failed: {e}"))
+    }
+}
+
+#[async_trait]
+impl Embedder for LazyOrtEmbedder {
+    async fn embed(&self, text: &str) -> Result<Vec<f32>> {
+        self.get_or_init().await?.embed(text).await
+    }
+
+    async fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        self.get_or_init().await?.embed_batch(texts).await
+    }
+
+    async fn is_available(&self) -> bool {
+        self.state.model_dir.join("model.onnx").is_file()
+            && self.state.model_dir.join("model.onnx_data").is_file()
+            && self.state.model_dir.join("tokenizer.json").is_file()
+    }
+
+    fn dimensions(&self) -> usize {
+        // BGE-M3 is the model managed by ModelManager for the ORT backend.
+        1024
+    }
+
+    fn model_name(&self) -> &str {
+        "bge-m3-onnx"
+    }
+}
+
 // ─── OpenVinoEmbedder ─────────────────────────────────────────────────────────
 
 /// Local ONNX-based embedder using openvino-rs crate directly (not ORT EP).
@@ -917,6 +1000,53 @@ mod tests {
     fn test_embedder_trait_ort() {
         fn assert_embedder<T: Embedder>() {}
         assert_embedder::<OrtEmbedder>();
+    }
+
+    #[test]
+    fn test_embedder_trait_lazy_ort() {
+        fn assert_embedder<T: Embedder>() {}
+        assert_embedder::<LazyOrtEmbedder>();
+    }
+
+    #[test]
+    fn test_lazy_ort_construction_does_not_load_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let embedder = LazyOrtEmbedder::with_pool_size(dir.path(), 0);
+
+        assert!(!embedder.is_loaded());
+        assert_eq!(embedder.dimensions(), 1024);
+        assert_eq!(embedder.model_name(), "bge-m3-onnx");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_lazy_ort_availability_does_not_load_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let embedder = LazyOrtEmbedder::with_pool_size(dir.path(), 1);
+
+        assert!(!embedder.is_available().await);
+        assert!(!embedder.is_loaded());
+    }
+
+    #[test]
+    #[ignore]
+    fn test_lazy_ort_real_model_loads_on_first_embedding() {
+        // Manual validation: requires ~/.cache/secall/models/bge-m3-onnx/.
+        let embedder = LazyOrtEmbedder::with_pool_size(&ort_model_dir(), 1);
+        assert!(
+            !embedder.is_loaded(),
+            "model must remain unloaded at construction"
+        );
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let embedding = rt
+            .block_on(embedder.embed("lazy loading validation"))
+            .expect("first embedding should initialize and use ORT");
+
+        assert!(
+            embedder.is_loaded(),
+            "first embedding should initialize ORT"
+        );
+        assert_eq!(embedding.len(), 1024, "bge-m3 dim should be 1024");
     }
 
     #[test]

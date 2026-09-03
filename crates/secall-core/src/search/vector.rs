@@ -10,7 +10,7 @@ use anyhow::Result;
 use super::ann::AnnIndex;
 use super::bm25::{IndexStats, SearchFilters, SearchResult, SessionMeta};
 use super::chunker::chunk_session;
-use super::embedding::{Embedder, OllamaEmbedder, OpenAIEmbedder, OrtEmbedder};
+use super::embedding::{Embedder, LazyOrtEmbedder, OllamaEmbedder, OpenAIEmbedder, OrtEmbedder};
 use super::model_manager::ModelManager;
 use crate::ingest::Session;
 use crate::store::db::Database;
@@ -450,17 +450,26 @@ pub async fn create_vector_indexer(config: &Config) -> Option<VectorIndexer> {
             }
 
             let pool = resolve_pool_size(config);
-            match OrtEmbedder::with_pool_size(&model_dir, pool) {
-                Ok(e) => {
-                    tracing::info!(
-                        pool_size = pool,
-                        "ort ONNX loaded, local vector search enabled"
-                    );
-                    VectorIndexer::new(Box::new(e))
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "ort load failed, trying Ollama fallback");
-                    return try_ollama_fallback_with_ann(config).await;
+            if config.embedding.lazy_load {
+                let e = LazyOrtEmbedder::with_pool_size(&model_dir, pool);
+                tracing::info!(
+                    pool_size = pool,
+                    "ort ONNX configured for lazy load, local vector search enabled"
+                );
+                VectorIndexer::new(Box::new(e))
+            } else {
+                match OrtEmbedder::with_pool_size(&model_dir, pool) {
+                    Ok(e) => {
+                        tracing::info!(
+                            pool_size = pool,
+                            "ort ONNX loaded, local vector search enabled"
+                        );
+                        VectorIndexer::new(Box::new(e))
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "ort load failed, trying Ollama fallback");
+                        return try_ollama_fallback_with_ann(config).await;
+                    }
                 }
             }
         }
@@ -554,22 +563,31 @@ async fn try_ort_cpu_fallback(config: &Config) -> Option<VectorIndexer> {
         .unwrap_or_else(default_model_path);
 
     let pool = resolve_pool_size(config);
-    match OrtEmbedder::with_pool_size(&model_dir, pool) {
-        Ok(e) => {
-            tracing::info!(
-                pool_size = pool,
-                "ORT CPU fallback loaded, vector search enabled"
-            );
-            let indexer = VectorIndexer::new(Box::new(e));
-            #[cfg(not(target_os = "windows"))]
-            let indexer = attach_ann_index(indexer);
-            Some(indexer)
+    let indexer = if config.embedding.lazy_load {
+        let e = LazyOrtEmbedder::with_pool_size(&model_dir, pool);
+        tracing::info!(
+            pool_size = pool,
+            "ORT CPU fallback configured for lazy load, vector search enabled"
+        );
+        VectorIndexer::new(Box::new(e))
+    } else {
+        match OrtEmbedder::with_pool_size(&model_dir, pool) {
+            Ok(e) => {
+                tracing::info!(
+                    pool_size = pool,
+                    "ORT CPU fallback loaded, vector search enabled"
+                );
+                VectorIndexer::new(Box::new(e))
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "ORT CPU fallback also failed, trying Ollama");
+                return try_ollama_fallback_with_ann(config).await;
+            }
         }
-        Err(e) => {
-            tracing::warn!(error = %e, "ORT CPU fallback also failed, trying Ollama");
-            try_ollama_fallback_with_ann(config).await
-        }
-    }
+    };
+    #[cfg(not(target_os = "windows"))]
+    let indexer = attach_ann_index(indexer);
+    Some(indexer)
 }
 
 async fn try_ollama_fallback_with_ann(config: &Config) -> Option<VectorIndexer> {

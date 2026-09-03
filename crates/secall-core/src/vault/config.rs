@@ -82,6 +82,9 @@ pub struct EmbeddingConfig {
     pub openvino_device: Option<String>,
     /// ORT session pool size. None = auto-detect from RAM (≤15GB→1, 16-31GB→2, ≥32GB→4)
     pub pool_size: Option<usize>,
+    /// Defer ORT model initialization until the first embedding request.
+    /// Disabled by default while the lazy-load path is validated.
+    pub lazy_load: bool,
     /// Ollama Cloud API host (ollama_cloud backend)
     pub cloud_host: Option<String>,
     /// Ollama Cloud embedding model name (ollama_cloud backend)
@@ -357,6 +360,7 @@ impl Default for EmbeddingConfig {
             openai_model: None,
             openvino_device: None,
             pool_size: None,
+            lazy_load: false,
             cloud_host: None,
             cloud_model: None,
             cloud_api_key: None,
@@ -781,6 +785,7 @@ path = "/tmp/test"
 
 [embedding]
 pool_size = 2
+lazy_load = true
 "#,
         )
         .unwrap();
@@ -792,6 +797,10 @@ pool_size = 2
             Some(2),
             "pool_size should round-trip as Some(2)"
         );
+        assert!(
+            config.embedding.lazy_load,
+            "lazy_load should round-trip as true"
+        );
     }
 
     #[test]
@@ -801,6 +810,7 @@ pool_size = 2
             config.embedding.pool_size, None,
             "pool_size default should be None (auto-detect)"
         );
+        assert!(!config.embedding.lazy_load, "lazy_load defaults to false");
     }
 
     #[test]
